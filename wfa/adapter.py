@@ -18,7 +18,14 @@ class ParamSpec(TypedDict):
 
 
 class BacktestAdapter(Protocol):
-    """Interface for a bot's backtest engine, used by the WFA runner."""
+    """Interface for a bot's backtest engine, used by the WFA runner.
+
+    Optional, not part of the required interface:
+        trade_rules() -> dict[str, Callable[[pd.DataFrame], Sequence[bool]]]
+            Rules every trade must obey (True = obeys), e.g. a maximum holding time.
+            The runner reports violations by the selected config in-sample and
+            out-of-sample; it never filters with them (see runner._trade_rules).
+    """
 
     bot_name: str    # e.g. "mybot"
     timeframe: str   # e.g. "4h"

@@ -56,6 +56,10 @@ try to kill a result before it reaches production:
 | `metrics.py` | `compute_oos_metrics()` over stitched OOS trades, plus `max_drawdown` and `return_degradation` |
 | `montecarlo.py` | `run_mc()` path simulation (reshuffle or bootstrap) producing `MCResult`, including probability of ruin |
 | `survival.py` | The absolute OOS survival gate: multi-filter funnel, per-symbol breadth classifier, trial-deflated Sharpe |
+| `null_test.py` | Block sign-flip null: a permutation p-value for the OOS edge, and how often the gate passes noise shaped like it |
+| `stability.py` | Pick churn across folds (how scattered the chosen params are vs random picks) and grid-edge share |
+| `manifest.py` | Run manifest, pre-registration stamps and the registered/exploratory ledger |
+| `compare.py` | Paired run-vs-run comparison over matched OOS folds |
 
 ### Data flow
 
@@ -112,10 +116,24 @@ python scripts/run_wfa.py --bot <name> --objective sortino --seed 42 --out runs/
 Options: `--objective` (sortino/calmar/sharpe/total_return/win_rate/profit_factor/psr) ·
 `--search` (random/grid/optuna) · `--budget` (trials per fold, default 100) · `--train-mo` /
 `--test-mo` · `--min-trades` (IS gate, default 10) · `--seed` (default 42) · `--capital`
-(default 10000) · `--out` (writes `wfa_result.json`).
+(default 10000) · `--purge-days` (embargo days, or `auto` = measured p95 holding time) ·
+`--window-check` (warn/error/off) · `--baselines` / `--baseline-k` (same-fold default and random
+configs) · `--write-stamp` / `--register` / `--registry-dir` / `--allow-engine-drift`
+(pre-registration) · `--out` (writes `wfa_result.json`, `manifest.json` and `oos_trades.csv`).
 
 Exits non-zero with an explicit message if zero folds were produced, rather than reporting an
 empty success.
+
+**Comparing two runs**
+
+```bash
+python scripts/compare_runs.py runs/before/ runs/after/ [--json report.json]
+```
+
+Pairs two `--out` runs fold by fold over the OOS windows both completed, lists every setup
+difference between their manifests (a changed data snapshot makes them NOT COMPARABLE), and runs a
+two-sided block sign-flip test on the per-fold P&L difference. It also reports the smallest p-value
+the fold count can reach, so an underpowered comparison says so instead of reading as "no effect".
 
 **Portal**
 
@@ -155,6 +173,16 @@ read from the environment (`TELEGRAM_BOT_TOKEN`, `HEALTH_TG_CHAT`) and scrubbed 
    sample risk), 10k paths by default, yielding probability of ruin and a worst-case drawdown
    distribution.
 
+5. **Harness integrity** ([design](docs/design/2026-09-27-harness-integrity-controls.md)) — checks on
+   the pipeline itself, report-only unless you opt in: trades must enter inside their fold window and
+   in-sample trades must not exit inside the OOS window (`purge_days="auto"` sizes the embargo); a
+   sign-flip null p-value; same-fold default and random baselines (is the optimiser adding
+   anything?); pick churn across folds; adapter-declared trade rules (optional `trade_rules()`)
+   checked in-sample vs out-of-sample; OOS trades still open or force-closed at the data's end;
+   and a run manifest with optional pre-registration. A known-edge self-test
+   (`tests/test_known_edge.py`) measures the gate's power and false-pass rate on synthetic
+   strategies with a known answer.
+
 ---
 
 ## Tests
@@ -163,16 +191,18 @@ read from the environment (`TELEGRAM_BOT_TOKEN`, `HEALTH_TG_CHAT`) and scrubbed 
 python -m pytest -q
 ```
 
-**226 passed, 1 skipped** (the skip is optuna, which is import-gated). Coverage includes folds,
+**338 passed, 1 skipped** (the skip is optuna, which is import-gated). Coverage includes folds,
 metrics, Monte Carlo, objectives, search, the full `run_wfa` loop against a synthetic adapter,
-portal logic, tripwire alerting and secret scrubbing, and a CI guard that fails the build if
+portal logic, tripwire alerting and secret scrubbing, the harness-integrity checks, a known-edge
+self-test (a planted edge must be found, pure noise must rarely pass), and a CI guard that fails the build if
 acausal `filtfilt` (lookahead) is ever introduced.
 
 ## Layout
 
 ```
 wfa/                 core package
-scripts/             run_wfa.py (CLI), rolling_psr_tripwire.py, systemd units
+scripts/             run_wfa.py (CLI), compare_runs.py, rolling_psr_tripwire.py, systemd units
+docs/design/         design notes
 portal/              Streamlit app (app.py) and help_text.py
 tests/               pytest suite
 ~/.wfa/config.toml   adapter registry
