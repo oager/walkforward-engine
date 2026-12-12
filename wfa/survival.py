@@ -14,6 +14,8 @@ daily Sharpe, so porting "Sharpe > 0.5" would be a metric-scale error
   - "survivable"    -> max drawdown % + Monte-Carlo P(ruin)
   - "meaningful"    -> minimum trade count
   - "holds broadly" -> per-symbol breadth (no single symbol carrying the pool)
+  - "beats noise"   -> sign-flip null p-value (report-only unless max_null_p is set;
+                       docs/design/2026-09-27-harness-integrity-controls.md §2)
 
 Thresholds are all configurable; defaults are conservative starting points. Calibrate
 against a known-good baseline before treating the verdict as a hard gate.
@@ -21,14 +23,15 @@ against a known-good baseline before treating the verdict as a hard gate.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
 
 from wfa.metrics import build_equity_curve, max_drawdown
-from wfa.objectives import _psr
+from wfa.null_test import sign_flip_null
+from wfa.objectives import _psr, compute_objective
 
 _EULER = 0.5772156649015329
 # Candidate column names that identify which asset a trade belongs to.
@@ -59,6 +62,16 @@ class SurvivalThresholds:
                                          # K = at least K must. A "situational" edge that fails breadth
                                          # is NOT discarded — the per-symbol map reports which assets it's
                                          # valid on (edges are asset/regime-specific; a BTC/ETH miss != dead).
+    # Sign-flip null (design §2): "is this edge distinguishable from noise shaped like it?"
+    run_null: bool = True                # the p-value is cheap (n_null statistic evaluations)
+    null_n: int = 2000
+    null_block_len: int | None = None    # None = ceil(n ** (1/3)); 1 = plain per-trade sign-flip
+    null_min_trades: int = 10
+    max_null_p: float | None = None      # None = REPORT ONLY (never changes the verdict); e.g. 0.05 gates
+    null_gate_n: int = 0                 # >0 = also re-run THIS gate (MC + null off) on that many null
+                                         # draws for its false-pass rate. Off by default: it costs a full
+                                         # gate evaluation per draw, which bulk callers must opt into.
+    null_seed: int = 42
 
 
 @dataclass
@@ -84,6 +97,8 @@ class SurvivalVerdict:
     psr: float | None
     n_trades: int
     per_symbol: dict | None = field(default=None)
+    null_p: float | None = None                # sign-flip p-value (design §2); None = not computed
+    null_false_pass_rate: float | None = None  # share of null draws this gate passed; None = not run
 
     def summary(self) -> str:
         lines = [f"SURVIVAL: {'PASS' if self.passed else 'FAIL'}  (n_trades={self.n_trades})"]
@@ -111,11 +126,14 @@ def evaluate_survival(
     degradation: float | None = None,
     thresholds: SurvivalThresholds | None = None,
     initial_capital: float = 10_000.0,
+    objective_name: str | None = None,
 ) -> SurvivalVerdict:
     """Apply the absolute-OOS survival funnel to a stitched OOS trade stream.
 
     `degradation` (1 - OOS_ret/IS_ret) gates the overfit filter; pass None when there
     is no IS comparison (e.g. a fixed-param full-history run) and that filter is skipped.
+    `objective_name` selects the statistic the sign-flip null re-computes (the run's own
+    objective); None = total pnl.
     """
     t = thresholds or SurvivalThresholds()
     filters: list[FilterResult] = []
@@ -178,6 +196,30 @@ def evaluate_survival(
         filters.append(FilterResult("mc_p_ruin", None, None, f"<= {t.mc_max_p_ruin}",
                                     f"skipped — need >= {t.mc_min_trades} trades"))
 
+    # 7. Sign-flip null — "beats noise shaped like itself" (design §2).
+    #    Report-only (passed=None) unless max_null_p is set, so by default it never
+    #    changes the verdict.
+    null_p: float | None = None
+    null_fpr: float | None = None
+    gated = t.max_null_p is not None
+    null_thr = f"<= {t.max_null_p}" if gated else "report only"
+    if not t.run_null:
+        filters.append(FilterResult("null_p", None, None, null_thr, "disabled (run_null=False)"))
+    elif n < t.null_min_trades:
+        filters.append(FilterResult("null_p", None, None, null_thr,
+                                    f"skipped — need >= {t.null_min_trades} trades"))
+    else:
+        try:
+            nr = _null_for(trades, t, objective_name, initial_capital)
+            null_p, null_fpr = nr.p_value, nr.false_pass_rate
+            ok = (null_p is not None and null_p <= t.max_null_p) if gated else None
+            filters.append(FilterResult("null_p", ok, null_p, null_thr, nr.note))
+        except Exception as exc:
+            # A gating null that crashed must FAIL, not pass unevaluated (swallowed-exception
+            # class); a report-only one stays a skip but says why.
+            filters.append(FilterResult("null_p", False if gated else None, None, null_thr,
+                                        f"NULL ERROR — not evaluated: {exc}"))
+
     per_symbol = per_symbol_breakdown(trades, t, initial_capital)
     if per_symbol:
         # Symbols below the min-trade floor are insufficient-data skips (passed=None),
@@ -207,7 +249,38 @@ def evaluate_survival(
 
     passed = all(f.passed for f in filters if f.passed is not None)
     return SurvivalVerdict(passed=passed, filters=filters, psr=psr,
-                           n_trades=n, per_symbol=per_symbol)
+                           n_trades=n, per_symbol=per_symbol,
+                           null_p=null_p, null_false_pass_rate=null_fpr)
+
+
+def _null_for(trades: pd.DataFrame, t: SurvivalThresholds, objective_name: str | None,
+              initial_capital: float):
+    """Run the sign-flip null with the run's own objective as its statistic."""
+    if objective_name:
+        name = objective_name
+
+        def statistic(d: pd.DataFrame) -> float:
+            return compute_objective(objective_name, d, build_equity_curve(d, initial_capital),
+                                     min_trades=0)
+    else:
+        name = "total_pnl"
+
+        def statistic(d: pd.DataFrame) -> float:
+            return float(d["pnl"].sum())
+
+    gate = None
+    if t.null_gate_n > 0:
+        # MC and the null itself are off inside the gate: MC is a risk test, not an edge
+        # test, and leaving the null on would recurse. Degradation is None (no IS side).
+        gate_t = replace(t, run_montecarlo=False, run_null=False)
+
+        def gate(d: pd.DataFrame) -> bool:
+            return evaluate_survival(d, degradation=None, thresholds=gate_t,
+                                     initial_capital=initial_capital).passed
+
+    return sign_flip_null(trades, statistic, statistic_name=name, n_null=t.null_n,
+                          block_len=t.null_block_len, seed=t.null_seed,
+                          gate=gate, n_gate=t.null_gate_n)
 
 
 def evaluate_wfa_result(result, thresholds: SurvivalThresholds | None = None,
@@ -218,6 +291,7 @@ def evaluate_wfa_result(result, thresholds: SurvivalThresholds | None = None,
         degradation=result.degradation,
         thresholds=thresholds,
         initial_capital=initial_capital,
+        objective_name=getattr(result, "objective", None),
     )
 
 
